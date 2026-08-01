@@ -1,0 +1,192 @@
+# Workflow CI específico del fork louzt/spotify-player
+#
+# NO duplica el upstream ci.yml (aome510/spotify-player ya tiene uno idéntico
+# que corre cuando abrimos PR). Este workflow es complementario y solo corre
+# en mi fork personal para:
+#   1. Sanitize pre-PR (regex scan de secrets en staged changes)
+#   2. Binary size budget (detectar regresiones de tamaño en release build)
+#   3. Feature flag audit (verificar que cambios a features están documentados)
+#
+# Security: runs-on: ubuntu-latest (NO self-hosted) porque louzt/spotify-player
+# es public repo. Per feedback-vps-runner-public-repo-restriction.md, public
+# repos NO pueden usar vps-runner-1 sin restrictions.
+
+name: louzt-fork-ci
+
+on:
+  push:
+    branches: [master, feat/**, fix/**, hardening/**]
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+# Cancelar runs previos cuando hay push nuevo (ahorra minutes)
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  RUST_FEATURES: "rodio-backend,media-control,image,notify,fzf"
+
+jobs:
+  # Job 1: Sanitize pre-PR
+  # Verifica que no hay secrets, IPs internas, o paths absolutos en archivos staged
+  sanitize:
+    name: Sanitize (secrets + paths)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # Necesario para diff contra base
+
+      - name: Detect secrets in changed files
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          set -euo pipefail
+          echo "==> Scanning for secrets in files changed vs $BASE_SHA"
+
+          # Archivos cambiados (incluye staged + working tree vs base)
+          CHANGED=$(git diff --name-only "$BASE_SHA"...HEAD 2>/dev/null || \
+                    git diff --name-only HEAD~5...HEAD)
+
+          if [ -z "$CHANGED" ]; then
+            echo "No changed files detected, scanning last 10 commits"
+            CHANGED=$(git diff --name-only HEAD~10...HEAD)
+          fi
+
+          echo "Files to scan: $(echo "$CHANGED" | wc -l)"
+
+          # Patterns prohibidos
+          # 1. AWS keys
+          # 2. GitHub PATs (ghp_, ghs_, gho_)
+          # 3. Spotify client IDs hardcoded (no NCSPOT_CLIENT_ID)
+          # 4. IPs internas (192.168.x, 10.x, 172.16-31.x)
+          # 5. Paths absolutos /home/lou/ o /root/
+          PATTERNS=(
+            'AKIA[0-9A-Z]{16}'
+            'ghp_[a-zA-Z0-9]{36}'
+            'ghs_[a-zA-Z0-9]{36}'
+            'gho_[a-zA-Z0-9]{36}'
+            'spotify:client:[a-f0-9]{32}'
+            '192\.168\.[0-9]+\.[0-9]+'
+            '10\.[0-9]+\.[0-9]+\.[0-9]+'
+            '172\.(1[6-9]|2[0-9]|3[01])\.[0-9]+\.[0-9]+'
+            '/home/lou/'
+            '/root/'
+          )
+
+          FAIL=0
+          for FILE in $CHANGED; do
+            [ -f "$FILE" ] || continue
+            # Solo escanear archivos de texto
+            if ! file --mime-type "$FILE" | grep -q 'text/'; then
+              continue
+            fi
+            for PAT in "${PATTERNS[@]}"; do
+              if grep -qE "$PAT" "$FILE" 2>/dev/null; then
+                echo "::error file=$FILE::Pattern '$PAT' detected"
+                FAIL=1
+              fi
+            done
+          done
+
+          if [ "$FAIL" = "1" ]; then
+            echo "::error::Sanitize FAILED. Run lzt-secret-scrubber or scripts/sanitize.sh before pushing."
+            exit 1
+          fi
+          echo "Sanitize OK"
+
+      - name: Detect TODO/FIXME/XXX in new code
+        run: |
+          set -euo pipefail
+          NEW_TODOS=$(git diff --diff-filter=AM HEAD~10...HEAD | \
+            grep -E '^\+.*(TODO|FIXME|XXX)' | \
+            grep -v -E '^\+\+\+' || true)
+          if [ -n "$NEW_TODOS" ]; then
+            echo "::warning::New TODO/FIXME/XXX markers:"
+            echo "$NEW_TODOS"
+          fi
+
+  # Job 2: Binary size budget
+  # Detecta regresiones de tamaño en release build
+  binary-budget:
+    name: Binary size budget
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+
+      - name: Cache cargo deps
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "spotify_player -> target"
+
+      - name: Build release binary
+        run: |
+          cd spotify_player
+          cargo build --release --locked --features ${{ env.RUST_FEATURES }}
+
+      - name: Verify binary size
+        run: |
+          set -euo pipefail
+          BINARY="spotify_player/target/release/spotify_player"
+          SIZE_BYTES=$(stat -c %s "$BINARY")
+          SIZE_MB=$(echo "scale=2; $SIZE_BYTES / 1024 / 1024" | bc)
+
+          # Budget: 50 MB para release con streaming feature
+          # (librespot + rustfft + ratatui-image suelen inflar)
+          MAX_MB=50
+
+          echo "Binary size: ${SIZE_MB} MB (${SIZE_BYTES} bytes)"
+
+          if (( $(echo "$SIZE_MB > $MAX_MB" | bc -l) )); then
+            echo "::error::Binary size ${SIZE_MB} MB exceeds budget ${MAX_MB} MB"
+            echo "Likely cause: new dep, missing LTO, or feature flag bloat"
+            exit 1
+          fi
+
+          echo "Binary size OK (${SIZE_MB} MB < ${MAX_MB} MB)"
+
+      - name: Upload binary as artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: spotify_player-linux-x64
+          path: spotify_player/target/release/spotify_player
+          retention-days: 7
+
+  # Job 3: Feature flag audit
+  # Verifica que cambios a [features] en Cargo.toml están documentados
+  feature-audit:
+    name: Feature flag audit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Detect feature flag changes
+        run: |
+          set -euo pipefail
+          CARGO_TOML="spotify_player/Cargo.toml"
+
+          # ¿Cambió la sección [features]?
+          if git diff HEAD~10...HEAD -- "$CARGO_TOML" | grep -qE '^\+.*[a-z-]+ = \['; then
+            echo "::warning::Feature flag additions detected. Verify:"
+            echo "  1. README.md 'Feature flags' section updated"
+            echo "  2. docs/config.md updated if user-facing"
+            echo "  3. examples/app.toml updated if applicable"
+
+            # Verificar que README fue tocado
+            if ! git diff HEAD~10...HEAD --name-only | grep -q 'README.md'; then
+              echo "::warning::README.md not updated but feature flags changed"
+            fi
+          fi
